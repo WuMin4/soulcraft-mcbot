@@ -1,0 +1,21 @@
+{
+  "name": "soulcraft-mcbot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Autonomous Minecraft bot powered by Mineflayer",
+  "scripts": {
+    "start": "node src/server/main.js",
+    "dev": "node --watch src/server/main.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "dotenv": "^17.2.3",
+    "mineflayer": "^4.33.0",
+    "mineflayer-pathfinder": "^2.4.5",
+    "vec3": "^0.1.10"
+  },
+  "engines": {
+    "node": ">=20.19"
+  }
+}
