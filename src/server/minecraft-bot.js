@@ -1,9 +1,18 @@
 import { Behavior, behaviorLabel, chooseAutonomousDecision, chooseGestureResponse } from "./autonomy.js";
 import { chooseOpenWorldAction, chooseWorldAction, summarizeInventory } from "./world-action-planner.js";
 import { classifyBlockChange, gazeDotToTarget, choosePlayerReaction, interactionWeight } from "./player-behavior.js";
-import { armorSlotForItem, chooseArmorUpgrades, chooseBestWeapon, isHostileMobName } from "./combat.js";
+import {
+  armorSlotForItem,
+  chooseArmorUpgrades,
+  chooseBestWeapon,
+  combatNeedsPathfinder,
+  combatProgressExpired,
+  combatRetryCooldown,
+  isHostileMobName
+} from "./combat.js";
 import { silentLogger } from "./logger.js";
 import { HumanPathfinder } from "./human-pathfinder.js";
+import { DEBUG_ACTION_NAMES, parseDebugCommand } from "./debug-commands.js";
 import { Vec3 } from "vec3";
 
 export class MinecraftBotController {
@@ -28,6 +37,9 @@ export class MinecraftBotController {
     this.nextWorldActionAt = Date.now();
     this.nextEquipmentCheckAt = 0;
     this.combatActive = false;
+    this.combatAbortRequested = false;
+    this.nextCombatAt = 0;
+    this.debugActionActive = false;
     this.nextAmbientActionAt = Date.now() + 900;
     this.pendingPlayerReaction = null;
     this.ownedCraftingTablePosition = null;
@@ -192,7 +204,16 @@ export class MinecraftBotController {
       this.requestEvaluation(true);
     });
 
-    // 不监听 chat/whisper，也不接收玩家命令。这里只采集世界状态。
+    // Normal mode never listens to chat. Debug chat control is registered
+    // only when explicitly enabled in the local configuration.
+    if (this.config.botDebugMode) {
+      this.logger.warn("debug_mode_enabled", { prefix: this.config.botDebugPrefix || "!bot" });
+      bot.on("chat", (username, message) => {
+        if (!username || username === bot.username) return;
+        void this.handleDebugChat(username, message);
+      });
+    }
+
     bot.on("physicsTick", () => {
       this.syncMovementAnimation();
       this.reconcileVehicleState();
@@ -434,6 +455,138 @@ export class MinecraftBotController {
     });
   }
 
+  async handleDebugChat(username, message) {
+    if (!this.config.botDebugMode) return false;
+    const command = parseDebugCommand(message, this.config.botDebugPrefix || "!bot");
+    if (!command) return false;
+    this.logger.info("debug_command", { username, command });
+
+    if (command.type === "list") {
+      this.sendDebugChat(`actions: ${DEBUG_ACTION_NAMES.join(", ")}`);
+      return true;
+    }
+    if (!DEBUG_ACTION_NAMES.includes(command.action)) {
+      this.sendDebugChat(`unknown action: ${command.action || "(empty)"}. Use ${(this.config.botDebugPrefix || "!bot")} actions`);
+      return true;
+    }
+    if (this.debugActionActive && !["status", "stop"].includes(command.action)) {
+      this.sendDebugChat("another debug action is still running");
+      return true;
+    }
+
+    if (!["status", "stop"].includes(command.action)) this.debugActionActive = true;
+    try {
+      const result = await this.executeDebugAction(command.action, username);
+      if (typeof result === "string") this.sendDebugChat(result);
+      else this.sendDebugChat(result ? `action completed: ${command.action}` : `action unavailable: ${command.action}`);
+    } catch (error) {
+      this.logger.warn("debug_action_failed", { username, action: command.action, error });
+      this.sendDebugChat(`action failed: ${command.action} (${error.message})`);
+    } finally {
+      if (!["status", "stop"].includes(command.action)) {
+        this.debugActionActive = false;
+        this.requestEvaluation(true);
+      }
+    }
+    return true;
+  }
+
+  sendDebugChat(message) {
+    const bot = this.bot;
+    if (!this.config.botDebugMode || typeof bot?.chat !== "function") return;
+    const text = String(message || "");
+    for (let offset = 0; offset < text.length; offset += 220) {
+      bot.chat(`[debug] ${text.slice(offset, offset + 220)}`);
+    }
+  }
+
+  async executeDebugAction(action, username) {
+    const bot = this.bot;
+    if (!bot?.entity) return false;
+    if (action === "status") {
+      const position = roundPosition(bot.entity.position);
+      return `behavior=${this.behavior.name} health=${bot.health} food=${bot.food} pos=${position.x},${position.y},${position.z} busy=${this.busy} combat=${this.combatActive}`;
+    }
+    if (action === "stop") {
+      this.combatAbortRequested = true;
+      this.decisionLockedUntil = Date.now();
+      this.stopMovement();
+      if (!this.combatActive) this.setBehavior(Behavior.IDLE, "debug_stop", username);
+      return "stop requested";
+    }
+    if (this.busy || this.eating || this.combatActive) return false;
+
+    if (action === "roam") return this.performAutonomousRoam(false, 3, 8, 3);
+    if (action === "look") {
+      await this.performAmbientAction();
+      return true;
+    }
+    if (action === "sneak") {
+      await this.performSneakBurst();
+      return true;
+    }
+    if (action === "jump") {
+      bot.setControlState("jump", true);
+      await delay(randomBetween(280, 460));
+      bot.setControlState("jump", false);
+      return true;
+    }
+    if (action === "follow") {
+      const player = this.closestPlayer();
+      if (!player) return false;
+      this.configureMovements();
+      bot.pathfinder.setGoal(new this.pathfinderApi.goals.GoalFollow(player.entity, 2), true);
+      this.setBehavior(Behavior.FOLLOWING, "debug_follow", player.name);
+      return true;
+    }
+    if (action === "world") {
+      this.nextWorldActionAt = 0;
+      await this.performWorldAction();
+      return true;
+    }
+    if (action === "mine") {
+      const block = this.findRandomMineableBlock();
+      if (!block) return false;
+      await this.mineBlock(block, "debug_mine");
+      return true;
+    }
+    if (action === "place") {
+      const names = this.randomPlaceableNames();
+      return names.length ? this.placeInventoryBlock(names, "debug_place") : false;
+    }
+    if (action === "craft") {
+      const table = this.findNearestBlock(["crafting_table"], 8);
+      return this.craftFirstAvailable(this.randomCraftCandidates(), table, "debug_craft");
+    }
+    if (action === "interact") return this.interactWithBlock(this.findNearestInteractiveBlock());
+    if (action === "container") return this.useContainer(this.findNearestContainer(), "store");
+    if (action === "pickup") {
+      const item = this.findNearbyDroppedItem(7);
+      return item ? this.collectDroppedItem(item) : false;
+    }
+    if (action === "eat") {
+      if (!this.findBestFood(true)) return false;
+      await this.eatAvailableFood();
+      return true;
+    }
+    if (action === "armor") return this.equipBestArmor();
+    if (action === "fight") {
+      const hostile = this.findNearestHostile(18);
+      return hostile ? this.engageHostile(hostile, { force: true }) : false;
+    }
+    if (action === "fish") {
+      const player = this.closestPlayer(13);
+      return player && this.isPlayerFishing(player.entity) ? this.fishAlongsidePlayer(player) : false;
+    }
+    if (action === "bucket") return this.useBucketAction();
+    if (action === "animal") return this.performAnimalCare();
+    if (action === "sleep") {
+      const bed = !bot.time?.isDay ? this.findNearestBlock(this.bedBlockNames(), 12) : null;
+      return bed ? this.sleepInBed(bed) : false;
+    }
+    return false;
+  }
+
   requestEvaluation(force = false) {
     if (this.evaluating) {
       this.pendingEvaluationForce ||= force;
@@ -513,6 +666,10 @@ export class MinecraftBotController {
       this.logEvaluationSummary("skip_combat_active");
       return;
     }
+    if (this.debugActionActive) {
+      this.logEvaluationSummary("skip_debug_action");
+      return;
+    }
     const now = Date.now();
     if (this.recoverStalledMovement(now)) return;
     if (this.busy) {
@@ -535,7 +692,9 @@ export class MinecraftBotController {
       await this.equipBestArmor();
     }
     const combatAggression = configFrequency(this.config.mcCombatAggression, 1, 0, 2);
-    const hostile = combatAggression > 0 ? this.findNearestHostile(10 + combatAggression * 4) : null;
+    const hostile = combatAggression > 0 && now >= this.nextCombatAt
+      ? this.findNearestHostile(10 + combatAggression * 4)
+      : null;
     if (hostile) {
       await this.engageHostile(hostile);
       return;
@@ -2399,17 +2558,24 @@ export class MinecraftBotController {
     }
   }
 
-  async engageHostile(initialTarget) {
+  async engageHostile(initialTarget, options = {}) {
     const bot = this.bot;
     const aggression = configFrequency(this.config.mcCombatAggression, 1, 0, 2);
-    if (!bot?.entity || bot.vehicle || !initialTarget?.position || this.combatActive || aggression <= 0) return false;
+    if (!bot?.entity || bot.vehicle || !initialTarget?.position || this.combatActive || aggression <= 0 ||
+      !options.force && Date.now() < this.nextCombatAt) return false;
     this.combatActive = true;
+    this.combatAbortRequested = false;
     const targetId = initialTarget.id;
-    const combatEndsAt = Date.now() + 12000;
+    const combatStartedAt = Date.now();
+    const combatEndsAt = combatStartedAt + 7500 + aggression * 1500;
     let attacked = false;
     let lastChaseAt = 0;
     let lastStrafeSide = "left";
     let shielding = false;
+    let chasingWithPathfinder = false;
+    let bestDistance = Infinity;
+    let lastProgressAt = combatStartedAt;
+    let exitReason = "time_slice_finished";
 
     try {
       await this.equipBestArmor();
@@ -2418,12 +2584,27 @@ export class MinecraftBotController {
       this.configureMovements();
       this.setBehavior(Behavior.COMBAT, "hostile_detected");
 
-      while (this.bot?.entity && !bot.vehicle && Date.now() < combatEndsAt) {
+      while (this.bot?.entity && !bot.vehicle && Date.now() < combatEndsAt && !this.combatAbortRequested) {
         const target = bot.entities[targetId];
         if (!target?.position || target.isValid === false || target.health <= 0 ||
-          !isHostileMobName(target.name || target.displayName)) break;
+          !isHostileMobName(target.name || target.displayName)) {
+          exitReason = "target_gone";
+          break;
+        }
         const distance = bot.entity.position.distanceTo(target.position);
-        if (distance > 18) break;
+        const verticalGap = Math.abs(bot.entity.position.y - target.position.y);
+        if (distance > 18) {
+          exitReason = "target_too_far";
+          break;
+        }
+        if (distance < bestDistance - .3) {
+          bestDistance = distance;
+          lastProgressAt = Date.now();
+        }
+        if (combatProgressExpired(Date.now(), lastProgressAt, distance, verticalGap)) {
+          exitReason = "target_unreachable";
+          break;
+        }
         const targetName = String(target.name || target.displayName || "").toLowerCase();
         const criticalThreat = /(?:creeper|warden|ravager|wither|breeze)/.test(targetName);
         const panicDistance = distance <= 2.15;
@@ -2434,8 +2615,9 @@ export class MinecraftBotController {
           }
           this.moveAwayFrom(target, 8);
           this.setBehavior(Behavior.COMBAT, "critical_health_repositioning");
-          await delay(260);
-          continue;
+          await delay(650);
+          exitReason = "critical_health";
+          break;
         }
 
         // Injured bots still fight when the situation is survivable. Keep a
@@ -2443,12 +2625,17 @@ export class MinecraftBotController {
         // low-health threshold.
         const injured = bot.health <= 8;
 
-        if (distance > 2.65) {
-          // Keep a live chase goal, but refresh it only a few times per
-          // second. Rebuilding the path every loop made the bot hesitate and
-          // lose sprint momentum.
-          if (Date.now() - lastChaseAt > 420 || !bot.pathfinder.goal) {
-            bot.pathfinder.setGoal(new this.pathfinderApi.goals.GoalFollow(target, 1.9 - aggression * .15), true);
+        if (combatNeedsPathfinder(distance, verticalGap)) {
+          // Let Pathfinder own all movement while closing distance. Manual
+          // forward/jump controls fight Pathfinder and make the bot spin when
+          // the target is above or below it.
+          if (!chasingWithPathfinder) {
+            bot.clearControlStates?.();
+            chasingWithPathfinder = true;
+          }
+          if (Date.now() - lastChaseAt > 650 || !bot.pathfinder.goal) {
+            const followRange = verticalGap > 1.25 ? .8 : 1.9 - aggression * .15;
+            bot.pathfinder.setGoal(new this.pathfinderApi.goals.GoalFollow(target, followRange), true);
             lastChaseAt = Date.now();
           }
           if (this.hasShieldInOffhand() && (this.isRangedHostile(target) || bot.health <= 11) && !shielding &&
@@ -2456,19 +2643,15 @@ export class MinecraftBotController {
             bot.activateItem(true);
             shielding = true;
           }
-          if (shielding && distance <= 6) bot.pathfinder.setGoal(null);
-          bot.setControlState("left", false);
-          bot.setControlState("right", false);
-          bot.setControlState("back", false);
-          bot.setControlState("forward", !shielding || distance > 6);
-          bot.setControlState("back", shielding && distance <= 6);
-          bot.setControlState("sprint", !injured && !shielding);
-          bot.setControlState("jump", Boolean(bot.entity.onGround && Math.random() < .1 + aggression * .06));
-          await delay(scaleInterval(85, aggression));
+          await delay(scaleInterval(120, aggression));
           continue;
         }
 
         bot.pathfinder.setGoal(null);
+        if (chasingWithPathfinder) {
+          bot.clearControlStates?.();
+          chasingWithPathfinder = false;
+        }
         if (shielding) {
           bot.deactivateItem?.();
           shielding = false;
@@ -2498,16 +2681,31 @@ export class MinecraftBotController {
         await delay(Math.max(330, scaleInterval(randomBetween(420, 535), aggression)));
         bot.setControlState("jump", false);
       }
+      if (this.combatAbortRequested) exitReason = "debug_stop";
       return attacked;
     } catch (error) {
+      exitReason = "error";
       this.emitEvent("command_error", { text: `自动战斗中断：${error.message}` });
       return attacked;
     } finally {
       if (shielding) bot.deactivateItem?.();
+      const remainingTarget = bot.entities?.[targetId];
+      const targetAlive = Boolean(remainingTarget?.position && remainingTarget.isValid !== false && remainingTarget.health !== 0);
+      const cooldownMs = combatRetryCooldown(targetAlive);
+      this.nextCombatAt = Date.now() + cooldownMs;
+      this.combatAbortRequested = false;
       this.combatActive = false;
+      this.logger.info("combat_disengaged", {
+        reason: exitReason,
+        target: remainingTarget?.name || initialTarget.name || initialTarget.displayName || null,
+        targetAlive,
+        attacked,
+        elapsedMs: Date.now() - combatStartedAt,
+        retryInMs: Math.round(cooldownMs)
+      });
       if (this.bot?.entity && this.behavior.name === Behavior.COMBAT) {
         this.stopMovement();
-        this.setBehavior(Behavior.IDLE, "combat_finished");
+        this.setBehavior(Behavior.IDLE, `combat_${exitReason}`);
       }
     }
   }

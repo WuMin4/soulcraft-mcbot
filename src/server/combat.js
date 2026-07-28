@@ -70,3 +70,18 @@ export function chooseArmorUpgrades(items = [], equipped = {}) {
   }
   return upgrades;
 }
+
+export function combatNeedsPathfinder(distance, verticalGap) {
+  return Number(distance) > 2.65 || Number(verticalGap) > 1.25;
+}
+
+export function combatProgressExpired(now, lastProgressAt, distance, verticalGap, timeoutMs = 4200) {
+  return Number(now) - Number(lastProgressAt) > timeoutMs &&
+    (Number(distance) > 3 || Number(verticalGap) > 1.35);
+}
+
+export function combatRetryCooldown(targetAlive, randomValue = Math.random()) {
+  if (!targetAlive) return 900;
+  const value = Math.min(1, Math.max(0, Number(randomValue) || 0));
+  return 3500 + value * 3000;
+}

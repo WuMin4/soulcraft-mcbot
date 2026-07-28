@@ -33,6 +33,8 @@ export function loadConfig(env = process.env) {
     mcBoldness: number(env.MC_BOLDNESS, 0.72),
     mcContainerActions: boolean(env.MC_CONTAINER_ACTIONS, true),
     mcPlayerSensing: boolean(env.MC_PLAYER_SENSING, true),
+    botDebugMode: boolean(env.BOT_DEBUG_MODE, false),
+    botDebugPrefix: env.BOT_DEBUG_PREFIX || "!bot",
     botLogLevel: (env.BOT_LOG_LEVEL || "info").toLowerCase(),
     botLogFile: env.BOT_LOG_FILE || "logs/bot.log",
     botLogConsole: boolean(env.BOT_LOG_CONSOLE, true)

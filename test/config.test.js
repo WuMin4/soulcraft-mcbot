@@ -8,6 +8,8 @@ test("loads standalone bot defaults", () => {
   assert.equal(config.mcPort, 25565);
   assert.equal(config.mcAutoConnect, true);
   assert.equal(config.mcAutonomy, true);
+  assert.equal(config.botDebugMode, false);
+  assert.equal(config.botDebugPrefix, "!bot");
   assert.equal(Object.keys(config).some((key) => /^(pet|live2d)/i.test(key)), false);
 });
 
@@ -18,7 +20,9 @@ test("limits configurable behavior ranges", () => {
     MC_MINING_FREQUENCY: "1.7",
     MC_PLACEMENT_FREQUENCY: "0.25",
     MC_COMBAT_AGGRESSION: "1.4",
-    MC_INVENTORY_RELIEF_SLOTS: "3"
+    MC_INVENTORY_RELIEF_SLOTS: "3",
+    BOT_DEBUG_MODE: "true",
+    BOT_DEBUG_PREFIX: "!debug"
   });
 
   assert.equal(config.mcFollowRadius, 48);
@@ -27,5 +31,7 @@ test("limits configurable behavior ranges", () => {
   assert.equal(config.mcPlacementFrequency, 0.25);
   assert.equal(config.mcCombatAggression, 1.4);
   assert.equal(config.mcInventoryReliefSlots, 3);
+  assert.equal(config.botDebugMode, true);
+  assert.equal(config.botDebugPrefix, "!debug");
   assert.equal(loadConfig({ MC_INTERACTION_FREQUENCY: "99" }).mcInteractionFrequency, 3);
 });

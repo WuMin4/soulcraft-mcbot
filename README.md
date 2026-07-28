@@ -4,7 +4,7 @@
 
 本项目从 SoulCraft MC Bot + Live2D 桌宠项目中独立拆分，只保留 Minecraft Bot。仓库中不包含 Electron、Live2D、Cubism Core、Soullink SDK、网页面板或 WebSocket 联动服务。
 
-Bot 不提供聊天命令，也不能由玩家手动控制。它会观察玩家与世界状态，自主决定跟随、探索、互动、挖掘、放置、合成、战斗、进食、睡觉、钓鱼、使用容器和处理背包等行为。
+Bot 在正常模式下不提供聊天命令，也不能由玩家手动控制。它会观察玩家与世界状态，自主决定跟随、探索、互动、挖掘、放置、合成、战斗、进食、睡觉、钓鱼、使用容器和处理背包等行为。测试服务器可显式开启 Debug 模式，通过聊天触发指定动作。
 
 ## 环境要求
 
@@ -56,6 +56,29 @@ npm run dev
 | `MC_ALLOW_TELEPORT` | `true` | 未检测到远处玩家实体时允许尝试传送 |
 
 完整配置见 [.env.example](./.env.example)。
+
+## Debug 模式
+
+Debug 模式默认关闭。只建议在本地或受信任的测试服务器开启，因为开启后任何能发送聊天消息的玩家都可以要求 Bot 执行动作。
+
+```dotenv
+BOT_DEBUG_MODE=true
+BOT_DEBUG_PREFIX=!bot
+```
+
+聊天命令：
+
+```text
+!bot actions       查看可执行动作
+!bot status        查看当前状态
+!bot run fight     执行指定动作
+!bot mine          也可以省略 run
+!bot stop          中止战斗和当前移动目标
+```
+
+动作包括：`status`、`stop`、`roam`、`look`、`sneak`、`jump`、`follow`、`world`、`mine`、`place`、`craft`、`interact`、`container`、`pickup`、`eat`、`armor`、`fight`、`fish`、`bucket`、`animal` 和 `sleep`。
+
+关闭 `BOT_DEBUG_MODE` 后不会注册聊天监听器，普通自主模式仍然不响应聊天。
 
 ## 日志
 
