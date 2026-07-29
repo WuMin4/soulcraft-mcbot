@@ -73,10 +73,16 @@ BOT_DEBUG_PREFIX=!bot
 !bot status        查看当前状态
 !bot run fight     执行指定动作
 !bot mine          也可以省略 run
-!bot stop          中止战斗和当前移动目标
+!bot run 5s mine; 5s place
+                    5 秒后挖掘，完成后再等 5 秒放置
+!bot stop          中止战斗、当前移动目标或尚未执行的延迟步骤
 ```
 
+延迟单位支持 `ms`、`s`、`m`，最长单步延迟为 10 分钟。多步动作使用分号或逗号分隔，每一步的延迟从上一步执行完成后开始计算，例如 `!bot sequence 2s look, 3s roam, 1s jump`。
+
 动作包括：`status`、`stop`、`roam`、`look`、`sneak`、`jump`、`follow`、`world`、`mine`、`place`、`craft`、`interact`、`container`、`pickup`、`eat`、`armor`、`fight`、`fish`、`bucket`、`animal` 和 `sleep`。
+
+自主放置会优先使用加工后的方块。原木、泥土、石头、矿石、沙砾、自然植物等可直接从环境获得的原始方块优先级较低；木板、石砖、玻璃、混凝土及其他加工或合成方块优先级较高。搭建随机结构时通常也会优先选择加工方块，但会保留少量混合自然材料的可能。
 
 关闭 `BOT_DEBUG_MODE` 后不会注册聊天监听器，普通自主模式仍然不响应聊天。
 

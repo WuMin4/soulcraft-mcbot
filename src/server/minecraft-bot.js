@@ -40,6 +40,9 @@ export class MinecraftBotController {
     this.combatAbortRequested = false;
     this.nextCombatAt = 0;
     this.debugActionActive = false;
+    this.debugSequenceGeneration = 0;
+    this.debugDelayTimer = null;
+    this.debugDelayResolve = null;
     this.nextAmbientActionAt = Date.now() + 900;
     this.pendingPlayerReaction = null;
     this.ownedCraftingTablePosition = null;
@@ -465,30 +468,87 @@ export class MinecraftBotController {
       this.sendDebugChat(`actions: ${DEBUG_ACTION_NAMES.join(", ")}`);
       return true;
     }
-    if (!DEBUG_ACTION_NAMES.includes(command.action)) {
-      this.sendDebugChat(`unknown action: ${command.action || "(empty)"}. Use ${(this.config.botDebugPrefix || "!bot")} actions`);
+    if (command.type === "invalid") {
+      this.sendDebugChat("invalid syntax. Example: !bot run 5s mine; 5s place");
       return true;
     }
-    if (this.debugActionActive && !["status", "stop"].includes(command.action)) {
+    const steps = command.type === "sequence" ? command.steps : [{ action: command.action, delayMs: 0 }];
+    const unknown = steps.find((step) => !DEBUG_ACTION_NAMES.includes(step.action));
+    if (unknown) {
+      this.sendDebugChat(`unknown action: ${unknown.action || "(empty)"}. Use ${(this.config.botDebugPrefix || "!bot")} actions`);
+      return true;
+    }
+    const standaloneAction = steps.length === 1 && steps[0].delayMs === 0 ? steps[0].action : null;
+    if (steps.some((step) => ["status", "stop"].includes(step.action)) && !["status", "stop"].includes(standaloneAction)) {
+      this.sendDebugChat("status and stop must be used as standalone commands");
+      return true;
+    }
+    if (this.debugActionActive && !["status", "stop"].includes(standaloneAction)) {
       this.sendDebugChat("another debug action is still running");
       return true;
     }
 
-    if (!["status", "stop"].includes(command.action)) this.debugActionActive = true;
+    if (standaloneAction === "stop") {
+      this.cancelDebugSequence();
+      const result = await this.executeDebugAction("stop", username);
+      this.sendDebugChat(result);
+      return true;
+    }
+    if (standaloneAction === "status") {
+      const result = await this.executeDebugAction("status", username);
+      this.sendDebugChat(typeof result === "string" ? result : "status unavailable");
+      return true;
+    }
+
+    const generation = ++this.debugSequenceGeneration;
+    this.debugActionActive = true;
     try {
-      const result = await this.executeDebugAction(command.action, username);
-      if (typeof result === "string") this.sendDebugChat(result);
-      else this.sendDebugChat(result ? `action completed: ${command.action}` : `action unavailable: ${command.action}`);
+      for (let index = 0; index < steps.length; index += 1) {
+        const step = steps[index];
+        if (step.delayMs > 0) {
+          this.sendDebugChat(`step ${index + 1}/${steps.length}: ${step.action} in ${formatDebugDelay(step.delayMs)}`);
+          if (!await this.waitForDebugDelay(step.delayMs, generation)) {
+            this.sendDebugChat("sequence canceled");
+            return true;
+          }
+        }
+        const result = await this.executeDebugAction(step.action, username);
+        if (typeof result === "string") this.sendDebugChat(result);
+        else this.sendDebugChat(result ? `action completed: ${step.action}` : `action unavailable: ${step.action}`);
+        if (generation !== this.debugSequenceGeneration) return true;
+      }
     } catch (error) {
-      this.logger.warn("debug_action_failed", { username, action: command.action, error });
-      this.sendDebugChat(`action failed: ${command.action} (${error.message})`);
+      this.logger.warn("debug_action_failed", { username, steps, error });
+      this.sendDebugChat(`action failed: ${error.message}`);
     } finally {
-      if (!["status", "stop"].includes(command.action)) {
+      if (generation === this.debugSequenceGeneration) {
         this.debugActionActive = false;
         this.requestEvaluation(true);
       }
     }
     return true;
+  }
+
+  waitForDebugDelay(milliseconds, generation) {
+    if (generation !== this.debugSequenceGeneration) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      this.debugDelayResolve = resolve;
+      this.debugDelayTimer = setTimeout(() => {
+        this.debugDelayTimer = null;
+        this.debugDelayResolve = null;
+        resolve(generation === this.debugSequenceGeneration);
+      }, milliseconds);
+    });
+  }
+
+  cancelDebugSequence() {
+    this.debugSequenceGeneration += 1;
+    if (this.debugDelayTimer) clearTimeout(this.debugDelayTimer);
+    this.debugDelayTimer = null;
+    const resolve = this.debugDelayResolve;
+    this.debugDelayResolve = null;
+    if (resolve) resolve(false);
+    this.debugActionActive = false;
   }
 
   sendDebugChat(message) {
@@ -2050,7 +2110,7 @@ export class MinecraftBotController {
         plan.reason
       );
       else if (plan.action === "place_block") await this.placeInventoryBlock(
-        ["cobblestone", "dirt", ...this.plankItemNames()],
+        placeableNames,
         plan.reason
       );
       else await this.performMicroAction();
@@ -2345,7 +2405,9 @@ export class MinecraftBotController {
 
   pickRemainingStructureMaterial(remaining) {
     const available = [...remaining.entries()].filter(([, count]) => count > 0).map(([name]) => name);
-    return available.length ? randomItem(available) : null;
+    if (!available.length) return null;
+    const processed = available.filter((name) => !isNaturallyObtainedBlock(name));
+    return processed.length && Math.random() < .82 ? randomItem(processed) : randomItem(available);
   }
 
   findStructurePlacement(targetPosition) {
@@ -4089,12 +4151,31 @@ function randomItem(items) {
   return items?.length ? items[Math.floor(Math.random() * items.length)] : null;
 }
 
-function placeableItemScore(name = "") {
+export function placeableItemScore(name = "") {
   const value = String(name).toLowerCase();
-  if (/(?:_planks|bricks|_brick|stone_bricks|polished_|cut_|glass$|concrete$)/.test(value)) return 5;
-  if (/(?:stone|cobblestone|deepslate|terracotta|wool)/.test(value)) return 3.5;
-  if (/(?:dirt|gravel|sand|netherrack|end_stone)/.test(value)) return 1;
-  return 2 + (value.length % 5) * .05;
+  if (isNaturallyObtainedBlock(value)) return 1 + (value.length % 5) * .05;
+  if (/(?:_planks|bricks|_brick|stone_bricks|polished_|cut_|glass$|concrete$|copper|quartz)/.test(value)) return 9;
+  return 7 + (value.length % 5) * .05;
+}
+
+export function isNaturallyObtainedBlock(name = "") {
+  const value = String(name).toLowerCase();
+  const naturalNames = new Set([
+    "stone", "cobblestone", "deepslate", "cobbled_deepslate", "granite", "diorite", "andesite", "tuff", "calcite",
+    "dripstone_block", "dirt", "grass_block", "coarse_dirt", "rooted_dirt", "podzol", "mycelium", "mud", "clay",
+    "sand", "red_sand", "gravel", "terracotta", "netherrack", "basalt", "blackstone", "end_stone", "obsidian",
+    "crying_obsidian", "bedrock", "ice", "packed_ice", "blue_ice", "snow_block", "moss_block", "soul_sand",
+    "soul_soil", "magma_block", "amethyst_block", "budding_amethyst", "sponge", "wet_sponge", "cactus",
+    "sugar_cane", "bamboo", "pumpkin", "melon", "mushroom_stem", "shroomlight"
+  ]);
+  return naturalNames.has(value) || /^raw_[a-z_]+_block$/.test(value) ||
+    /(?:_ore|_leaves|_sapling|_log|_stem|_hyphae|_wood|_nylium|_wool|_coral_block|_mushroom_block|_wart_block)$/.test(value);
+}
+
+function formatDebugDelay(milliseconds) {
+  if (milliseconds % 60_000 === 0) return `${milliseconds / 60_000}m`;
+  if (milliseconds % 1_000 === 0) return `${milliseconds / 1_000}s`;
+  return `${milliseconds}ms`;
 }
 
 function chooseStructureBlueprint() {
